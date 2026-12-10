@@ -1,0 +1,91 @@
+name: Sync stablyai/orca upstream Release
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 8 * * *"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y gh jq curl
+
+      - name: Sync releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: stablyai/orca
+          TARGET: ${{ github.repository }}
+        run: |
+          set -e
+          TMP_DIR="./assets_tmp"
+          mkdir -p "$TMP_DIR"
+
+          # 拉取上游全部 release，反转：旧版本先跑
+          gh release list -R "$UPSTREAM" --limit 200 --json tagName,name,isDraft,isPrerelease \
+            | jq 'reverse | .[]' -c | while read -r r; do
+              TAG=$(echo "$r" | jq -r .tagName)
+              NAME=$(echo "$r" | jq -r .name)
+              IS_DRAFT=$(echo "$r" | jq -r .isDraft)
+              IS_PRERELEASE=$(echo "$r" | jq -r .isPrerelease)
+              echo "-------- Processing tag: $TAG --------"
+
+              # 检查目标仓库是否已有这个 release
+              if gh release view -R "$TARGET" "$TAG" >/dev/null 2>&1; then
+                echo "✅ Release $TAG already exists in target, skip"
+                continue
+              fi
+
+              echo "🔄 Fetch upstream release full info for $TAG"
+              if ! FULL=$(gh release view -R "$UPSTREAM" "$TAG" --json body,assets,name,isDraft,isPrerelease); then
+                echo "⚠️ upstream $TAG release not found, skip"
+                continue
+              fi
+
+              BODY=$(echo "$FULL" | jq -r .body)
+              ASSET_COUNT=$(echo "$FULL" | jq '.assets | length')
+
+              # 构造参数
+              ARGS=()
+              if [ "$IS_DRAFT" = "true" ]; then
+                ARGS+=(--draft)
+              fi
+              if [ "$IS_PRERELEASE" = "true" ]; then
+                ARGS+=(--prerelease)
+              fi
+
+              # 创建 release
+              echo "📌 Create release $TAG"
+              gh release create -R "$TARGET" "$TAG" \
+                --title "$NAME" \
+                --notes "$BODY" \
+                "${ARGS[@]}"
+
+              # 下载并上传资产
+              echo "📦 Download & upload $ASSET_COUNT assets"
+              echo "$FULL" | jq -c '.assets[]' | while read -r asset; do
+                A_NAME=$(echo "$asset" | jq -r .name)
+                A_URL=$(echo "$asset" | jq -r .browserDownloadUrl)
+                echo "   -> $A_NAME"
+                if [ -z "$A_URL" ] || [ "$A_URL" = "null" ]; then
+                  echo "      skip: no download url"
+                  continue
+                fi
+                curl -L -f -o "$TMP_DIR/$A_NAME" "$A_URL" || {
+                  echo "      download $A_NAME failed, skip this asset"
+                  continue
+                }
+                gh release upload -R "$TARGET" "$TAG" "$TMP_DIR/$A_NAME" --clobber || {
+                  echo "      upload $A_NAME failed, skip"
+                  continue
+                }
+                rm -f "$TMP_DIR/$A_NAME"
+              done
+              echo "✅ Finished $TAG"
+            done
+          rm -rf "$TMP_DIR"
+          echo "🎉 All sync loop done"
