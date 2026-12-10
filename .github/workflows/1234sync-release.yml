@@ -1,4 +1,4 @@
-name: Sync stablyai/orca Release + Tags
+name: Sync stablyai/orca Release
 on:
   workflow_dispatch:
   schedule:
@@ -7,73 +7,73 @@ on:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install -y gh jq curl git
+          sudo apt install -y gh jq curl
 
-      - name: Checkout target repo
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Sync upstream tags
+      - name: Sync releases via GitHub API
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM: stablyai/orca
           TARGET: ${{ github.repository }}
         run: |
           set +e
-          echo "Fetch all tags from upstream..."
-          git remote add upstream https://github.com/${UPSTREAM}.git 2>/dev/null || true
-          git fetch upstream --tags
-          git push origin --tags --force
-          echo "✅ Tags synced"
-
-      - name: Sync releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UPSTREAM: stablyai/orca
-          TARGET: ${{ github.repository }}
-        run: |
-          TMP_DIR="./assets_tmp"
+          TMP_DIR="./tmp"
           mkdir -p "$TMP_DIR"
-          set +e
 
-          gh release list -R "$UPSTREAM" --limit 500 --json tagName,name,isDraft,isPrerelease \
-            | jq 'reverse | .[]' -c | while read -r r; do
-              TAG=$(echo "$r" | jq -r .tagName)
-              NAME=$(echo "$r" | jq -r .name)
-              IS_DRAFT=$(echo "$r" | jq -r .isDraft)
-              IS_PRERELEASE=$(echo "$r" | jq -r .isPrerelease)
-              echo "-------- Processing tag: $TAG --------"
+          # 获取上游全部 releases，旧版本在前
+          ALL_REL=$(gh api --paginate "/repos/${UPSTREAM}/releases?per_page=100")
+          echo "$ALL_REL" | jq 'sort_by(.publishedAt) | .[]' -c | while read -r item; do
+            TAG=$(echo "$item" | jq -r '.tag_name')
+            NAME=$(echo "$item" | jq -r '.name')
+            BODY=$(echo "$item" | jq -r '.body')
+            TARGET_COMMIT=$(echo "$item" | jq -r '.target_commitish')
+            IS_DRAFT=$(echo "$item" | jq -r '.draft')
+            IS_PRERELEASE=$(echo "$item" | jq -r '.prerelease')
 
-              if gh release view -R "$TARGET" "$TAG" >/dev/null 2>&1; then
-                echo "✅ Release $TAG already exists, skip"
+            echo "-------- Processing $TAG --------"
+
+            # 检查目标仓库是否已有该 release
+            if gh release view -R "$TARGET" "$TAG" >/dev/null 2>&1; then
+              echo "✅ Release $TAG exists, skip"
+              continue
+            fi
+
+            # 检查目标仓库是否已有这个 tag，没有就从上游拿 commit 直接创建远端tag
+            if ! gh api "/repos/${TARGET}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+              echo "🔧 Target missing tag $TAG, create tag ref remotely"
+              COMMIT_SHA=$(gh api "/repos/${UPSTREAM}/git/ref/tags/${TAG}" 2>/dev/null | jq -r '.object.sha')
+              if [[ -z "$COMMIT_SHA" || "$COMMIT_SHA" == "null" ]]; then
+                echo "⚠️ Cannot get tag sha for $TAG, skip this release"
                 continue
               fi
+              gh api --method POST "/repos/${TARGET}/git/refs" \
+                -f ref="refs/tags/${TAG}" \
+                -f sha="$COMMIT_SHA" || {
+                  echo "⚠️ create remote tag $TAG failed, skip"
+                  continue
+                }
+            fi
 
-              echo "🔄 Fetch upstream release full info"
-              FULL=$(gh release view -R "$UPSTREAM" "$TAG" --json body,name,isDraft,isPrerelease 2>/dev/null || true)
-              if [ -z "$FULL" ] || [ "$FULL" = "null" ]; then
-                echo "⚠️ upstream $TAG no release entry, skip"
+            # 创建release
+            ARGS=()
+            [[ "$IS_DRAFT" == "true" ]] && ARGS+=(--draft)
+            [[ "$IS_PRERELEASE" == "true" ]] && ARGS+=(--prerelease)
+
+            gh release create -R "$TARGET" "$TAG" \
+              --title "$NAME" \
+              --notes "$BODY" \
+              "${ARGS[@]}" || {
+                echo "⚠️ create release $TAG failed"
                 continue
-              fi
+              }
+            echo "✅ Created release $TAG"
+          done
 
-              BODY=$(echo "$FULL" | jq -r .body)
-              ARGS=()
-              [ "$IS_DRAFT" = "true" ] && ARGS+=(--draft)
-              [ "$IS_PRERELEASE" = "true" ] && ARGS+=(--prerelease)
-
-              echo "📌 Create release $TAG"
-              gh release create -R "$TARGET" "$TAG" \
-                --title "$NAME" \
-                --notes "$BODY" \
-                "${ARGS[@]}"
-              echo "✅ Release $TAG created, body links preserved"
-            done
           rm -rf "$TMP_DIR"
-          echo "🎉 All sync finished"
+          echo "🎉 Sync done"
