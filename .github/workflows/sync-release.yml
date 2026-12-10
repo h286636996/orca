@@ -1,4 +1,4 @@
-name: Sync stablyai/orca upstream Release
+name: Sync stablyai/orca Release + Tags
 on:
   workflow_dispatch:
   schedule:
@@ -13,7 +13,25 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install -y gh jq curl
+          sudo apt install -y gh jq curl git
+
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: stablyai/orca
+          TARGET: ${{ github.repository }}
+        run: |
+          set +e
+          echo "Fetch all tags from upstream..."
+          git remote add upstream https://github.com/${UPSTREAM}.git 2>/dev/null || true
+          git fetch upstream --tags
+          git push origin --tags --force
+          echo "✅ Tags synced"
 
       - name: Sync releases
         env:
@@ -21,12 +39,11 @@ jobs:
           UPSTREAM: stablyai/orca
           TARGET: ${{ github.repository }}
         run: |
-          set -e
           TMP_DIR="./assets_tmp"
           mkdir -p "$TMP_DIR"
+          set +e
 
-          # 拉取上游全部 release，反转：旧版本先跑
-          gh release list -R "$UPSTREAM" --limit 200 --json tagName,name,isDraft,isPrerelease \
+          gh release list -R "$UPSTREAM" --limit 500 --json tagName,name,isDraft,isPrerelease \
             | jq 'reverse | .[]' -c | while read -r r; do
               TAG=$(echo "$r" | jq -r .tagName)
               NAME=$(echo "$r" | jq -r .name)
@@ -34,58 +51,29 @@ jobs:
               IS_PRERELEASE=$(echo "$r" | jq -r .isPrerelease)
               echo "-------- Processing tag: $TAG --------"
 
-              # 检查目标仓库是否已有这个 release
               if gh release view -R "$TARGET" "$TAG" >/dev/null 2>&1; then
-                echo "✅ Release $TAG already exists in target, skip"
+                echo "✅ Release $TAG already exists, skip"
                 continue
               fi
 
-              echo "🔄 Fetch upstream release full info for $TAG"
-              if ! FULL=$(gh release view -R "$UPSTREAM" "$TAG" --json body,assets,name,isDraft,isPrerelease); then
-                echo "⚠️ upstream $TAG release not found, skip"
+              echo "🔄 Fetch upstream release full info"
+              FULL=$(gh release view -R "$UPSTREAM" "$TAG" --json body,name,isDraft,isPrerelease 2>/dev/null || true)
+              if [ -z "$FULL" ] || [ "$FULL" = "null" ]; then
+                echo "⚠️ upstream $TAG no release entry, skip"
                 continue
               fi
 
               BODY=$(echo "$FULL" | jq -r .body)
-              ASSET_COUNT=$(echo "$FULL" | jq '.assets | length')
-
-              # 构造参数
               ARGS=()
-              if [ "$IS_DRAFT" = "true" ]; then
-                ARGS+=(--draft)
-              fi
-              if [ "$IS_PRERELEASE" = "true" ]; then
-                ARGS+=(--prerelease)
-              fi
+              [ "$IS_DRAFT" = "true" ] && ARGS+=(--draft)
+              [ "$IS_PRERELEASE" = "true" ] && ARGS+=(--prerelease)
 
-              # 创建 release
               echo "📌 Create release $TAG"
               gh release create -R "$TARGET" "$TAG" \
                 --title "$NAME" \
                 --notes "$BODY" \
                 "${ARGS[@]}"
-
-              # 下载并上传资产
-              echo "📦 Download & upload $ASSET_COUNT assets"
-              echo "$FULL" | jq -c '.assets[]' | while read -r asset; do
-                A_NAME=$(echo "$asset" | jq -r .name)
-                A_URL=$(echo "$asset" | jq -r .browserDownloadUrl)
-                echo "   -> $A_NAME"
-                if [ -z "$A_URL" ] || [ "$A_URL" = "null" ]; then
-                  echo "      skip: no download url"
-                  continue
-                fi
-                curl -L -f -o "$TMP_DIR/$A_NAME" "$A_URL" || {
-                  echo "      download $A_NAME failed, skip this asset"
-                  continue
-                }
-                gh release upload -R "$TARGET" "$TAG" "$TMP_DIR/$A_NAME" --clobber || {
-                  echo "      upload $A_NAME failed, skip"
-                  continue
-                }
-                rm -f "$TMP_DIR/$A_NAME"
-              done
-              echo "✅ Finished $TAG"
+              echo "✅ Release $TAG created, body links preserved"
             done
           rm -rf "$TMP_DIR"
-          echo "🎉 All sync loop done"
+          echo "🎉 All sync finished"
